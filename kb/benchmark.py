@@ -36,16 +36,15 @@ def _systems() -> dict:
 
 
 def load_questions() -> list[dict]:
-    return json.loads((config.DATA / "questions.json").read_text())
+    return json.loads((config.DATA / "questions.json").read_text(encoding="utf-8"))
 
 
 # --------------------------------------------------------------------------- metrics
 def page_recall(pages: list[str], gold: list[str]) -> float | None:
-    """Fraction of gold pages that appear in `pages`. None when there are no gold pages
-    (unanswerable questions), so they do not distort the average."""
-    # Part 7 — TODO: recall over gold pages, None for empty gold
-    raise NotImplementedError("TODO(Part 7): recall over gold pages, None for empty gold")
-
+    if not gold:
+        return None
+    seen = set(pages)
+    return sum(g in seen for g in gold) / len(gold)
 
 JUDGE_SYSTEM = """You grade answers about a software SDK against a reference answer.
 Reply with one JSON object: {"score": 0 | 0.5 | 1, "reason": "<one sentence>"}.
@@ -61,11 +60,28 @@ Ignore citation format and wording."""
 
 
 def judge(q: dict, answer: str) -> dict:
-    """LLM-as-judge on the strong tier. Returns {"score": float in {0, 0.5, 1}, "reason": str}.
-    Shortcut without an LLM call: for an unanswerable question, an answer containing ABSTAIN
-    scores 1. Clamp anything unexpected to the nearest allowed value."""
-    # Part 7 — TODO: abstention shortcut, prompt, parse, clamp
-    raise NotImplementedError("TODO(Part 7): abstention shortcut, prompt, parse, clamp")
+    if q.get("type") == "unanswerable" and ABSTAIN in (answer or "").lower():
+        return {"score": 1.0, "reason": "correctly abstained"}
+
+    prompt = (
+        f"Question: {q['question']}\n"
+        f"Reference answer: {q['expected']}\n"
+        f"Model answer: {answer}"
+    )
+
+    reply = llm.chat(prompt, system=JUDGE_SYSTEM, tier="strong", max_tokens=200)
+    data = llm.parse_json(reply, default={})
+    if not isinstance(data, dict):
+        data = {}
+
+    try:
+        s = float(data.get("score", 0.0))
+    except (TypeError, ValueError):
+        s = 0.0
+    score = min((0.0, 0.5, 1.0), key=lambda a: abs(a - s))
+
+    reason = str(data.get("reason") or "").strip()
+    return {"score": score, "reason": reason}
 
 
 # --------------------------------------------------------------------------- run
@@ -103,10 +119,10 @@ def run(systems: list[str], ids: list[str] | None = None) -> None:
     questions = [q for q in load_questions() if not ids or q["id"] in ids]
     done = set()
     if RESULTS.exists():
-        done = {(r["system"], r["id"]) for r in map(json.loads, RESULTS.read_text().splitlines())}
+        done = {(r["system"], r["id"]) for r in map(json.loads, RESULTS.read_text(encoding="utf-8").splitlines())}
     jobs = [(s, q) for s in systems for q in questions if (s, q["id"]) not in done]
     print(f"{len(jobs)} runs to do ({len(done)} already in {RESULTS.name}), {config.WORKERS} workers")
-    with RESULTS.open("a") as f:
+    with RESULTS.open("a", encoding="utf-8") as f:
         for i, row in enumerate(llm.imap(lambda job: run_one(job[0], table[job[0]], job[1]), jobs), 1):
             f.write(json.dumps(row, ensure_ascii=False) + "\n")
             f.flush()
@@ -148,7 +164,7 @@ def _price_line(rows) -> str:
 def report() -> str:
     if not RESULTS.exists():
         raise SystemExit("no results yet: run `python -m kb.benchmark` first")
-    rows = [json.loads(line) for line in RESULTS.read_text().splitlines()]
+    rows = [json.loads(line) for line in RESULTS.read_text(encoding="utf-8").splitlines()]
     latest = {(r["system"], r["id"]): r for r in rows}          # last run wins
     by_sys = defaultdict(list)
     for r in latest.values():
@@ -175,7 +191,7 @@ def report() -> str:
         lines.append(f"| {t} (n={n}) | " + " | ".join(cells) + " |")
     costs_path = config.OUT / "index_costs.json"
     if costs_path.exists():
-        costs = json.loads(costs_path.read_text())
+        costs = json.loads(costs_path.read_text(encoding="utf-8"))
         lines += ["", "## One-off indexing cost", "", "| index | LLM calls | tokens in / out | LLM time (s) | cost (USD) |",
                   "|---|---|---|---|---|"]
         for name, c in costs.items():
@@ -189,7 +205,7 @@ def report() -> str:
               "indexing cost is priced when the index is built. "
               "Latency = max(wall time, recorded LLM time): cache hits replay the original call latency."]
     text = "\n".join(lines) + "\n"
-    REPORT.write_text(text)
+    REPORT.write_text(text, encoding="utf-8")
     return text
 
 

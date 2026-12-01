@@ -82,25 +82,70 @@ def _context(evidence: dict[str, dict]) -> str:
 
 # --------------------------------------------------------------------------- agent
 def judge(question: str, evidence: dict[str, dict], history: list[dict]) -> dict:
-    """Ask the fast model for a sufficiency verdict + next action. Always returns a dict with
-    keys sufficient (bool), missing (str), action (str), arg (str)."""
-    # Part 3 — TODO: build the prompt (question, evidence, previous actions), call llm.chat with
-    raise NotImplementedError("TODO(Part 3): build the prompt (question, evidence, previous actions), call llm.chat with")
+    pages = sorted({it["slug"] for it in evidence.values()})
+    past = [f"{h.get('action')}({h.get('arg', '')})" for h in history]
+    prompt = (
+        f"Question: {question}\n"
+        f"Pages already retrieved: {', '.join(pages) or 'none'}\n"
+        f"Previous actions: {', '.join(past) or 'none'}\n\n"
+        f"Evidence:\n{_context(evidence)}"
+    )
 
+    reply = llm.chat(prompt, system=JUDGE_SYSTEM, tier="fast", max_tokens=250)
+    raw = llm.parse_json(reply, default={})
+    if not isinstance(raw, dict):
+        raw = {}
+
+    sufficient = bool(raw.get("sufficient", False))
+    missing = str(raw.get("missing") or "")
+    action = str(raw.get("action") or "answer")
+    arg = str(raw.get("arg") or "")
+
+    if action not in TOOLS and action != "answer":
+        action = "answer"
+    if sufficient:
+        action = "answer"
+
+    return {
+        "sufficient": sufficient,
+        "missing": missing,
+        "action": action,
+        "arg": arg,
+    }
 
 def answer(question: str, max_steps: int = 4) -> dict:
-    """Run the loop. Returns {answer, pages, steps, sufficient, trace, context_tokens}.
+    evidence = {it["id"]: it for it in tool_search(question)}
+    trace: list[dict] = []
 
-    1. Start with tool_search(question).
-    2. Up to max_steps times: verdict = judge(...); append it to the trace; stop if it says answer;
-       otherwise run TOOLS[action](arg) and add new items to the evidence (dedupe by id).
-       If an action adds nothing new, stop (the agent is stuck).
-    3. generate(question, context). Record whether the last verdict was sufficient: that is the
-       signal for *selective generation* (you may abstain when it is False).
-    """
-    # Part 3 — TODO: implement the loop described above
-    raise NotImplementedError("TODO(Part 3): implement the loop described above")
+    for _ in range(max_steps):
+        verdict = judge(question, evidence, trace)
+        trace.append(verdict)
 
+        if verdict["action"] == "answer" or not verdict["arg"]:
+            break
+
+        hits = TOOLS[verdict["action"]](verdict["arg"])
+        new = [it for it in hits if it["id"] not in evidence]
+        verdict["added"] = [it["id"] for it in new]
+
+        if not new:
+            break
+
+        for it in new:
+            evidence[it["id"]] = it
+
+    ctx = _context(evidence)
+    sufficient = bool(trace and trace[-1]["sufficient"])
+    pages = list(dict.fromkeys(it["slug"] for it in evidence.values()))
+
+    return {
+        "answer": generate(question, ctx),
+        "pages": pages,
+        "steps": len(trace),
+        "sufficient": sufficient,
+        "trace": trace,
+        "context_tokens": llm.approx_tokens(ctx),
+    }
 
 if __name__ == "__main__":
     q = " ".join(sys.argv[1:]) or "Can I use the 3D view together with map mode?"
