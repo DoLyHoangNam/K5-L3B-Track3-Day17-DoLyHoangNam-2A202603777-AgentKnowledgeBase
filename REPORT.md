@@ -166,3 +166,21 @@ Bootstrap 95% CI (1.000 lần lấy mẫu lại 25 câu):
 > *"Với một bộ tài liệu SDK thật của công ty, tôi sẽ chọn **`flat` RAG (dùng `heading_chunks` + BM25 tách `camelCase`) làm mặc định, kết hợp nâng cấp có chọn lọc sang `agentic` cho câu phức tạp và chạy lint kiểu `wiki` định kỳ để bắt mâu thuẫn tài liệu** vì **số liệu cho thấy `flat` đạt 96% accuracy với chỉ 1 lần gọi (\$0,0001/câu, 0 chi phí index)**."*
 
 Cụ thể, với corpus tài liệu kỹ thuật cỡ ~100–500 trang mà truy vấn thường nhắc tên tính năng/API, đầu tư dựng Knowledge Graph hay Compiled Wiki chỉ để trả lời hỏi-đáp không đáng tiền index (thua `flat` 14–26 pp với 95% CI có ý nghĩa thống kê và không bao giờ hòa vốn token). Thay vào đó, nên tối ưu chunking theo heading + tokenizer chuyên cho mã nguồn, chỉ bật vòng lặp `agentic` (`open_page`/`follow_links`) khi ngữ cảnh ban đầu chưa đủ để cứu các câu tổng hợp dài như `q07`, và tận dụng bước lint của `wiki` như một công cụ kiểm định chất lượng tài liệu giúp phát hiện mâu thuẫn thực sự (như lỗi PDFKit ở `q11`) để sửa ngay tại nguồn.
+
+## Bonus — Global Summaries (Louvain Community Search, `kb/global_rag.py`)
+
+Cài đặt thêm chế độ **Global Search** theo Microsoft GraphRAG (Edge et al., arXiv:2404.16130) trong `kb/global_rag.py` (không sửa `data/questions.json`):
+- **Phân cụm cộng đồng:** chiếu đồ thị thành đồ thị vô hướng có trọng số (bỏ `IN_SECTION`, `NEXT`, `MEMBER_OF`; trọng số 3,0 cho cạnh `llm`), gom bằng `networkx.community.louvain_communities(..., seed=42)` → thu được **18 cộng đồng**, giữ **15 cộng đồng** có ≥ 4 node (`C06` gom đúng `graph-nexus-features-graph-centrality`, `C08` gom đúng `graph-nexus-integrations-webgl`).
+- **Chi phí tóm tắt 15 cộng đồng:** **15 lời gọi**, **26.812 token vào / 6.931 token ra**, **31,0s**, **\$0,0055**.
+- **Đánh giá trên nhóm `aggregation` (`q07`, `q21`) bằng cùng `benchmark.judge`:**
+
+| Hệ thống | `q07` | `q21` | `aggregation` (n=2) | Recall | Calls / q | Cost / q (USD) |
+|---|---:|---:|---:|---:|---:|---:|
+| `graph` (local) | 0,0 | 1,0 | 50% | 50% | 1,0 | 0,0003 |
+| `hybrid` (local) | 0,0 | 1,0 | 50% | 100% | 1,0 | 0,0003 |
+| `flat` | 0,5 | 1,0 | 75% | 100% | 1,0 | 0,0001 |
+| `agentic` | 1,0 | 1,0 | 100% | 100% | 2,2 | 0,0003 |
+| **`global`** *(chỉ tóm tắt cộng đồng)* | **0,0** | **0,0** | **0%** | **100%** | 5,0 | 0,0012 |
+| **`global_drift`** *(tóm tắt cộng đồng + drill-down chunk trong cộng đồng)* | **1,0** | **1,0** | **100%** | **100%** | 5,0 | 0,0010 |
+
+- **Phân tích:** Louvain gom cụm rất chính xác (cả `global` và `global_drift` đều đạt recall **100%**), nhưng **`global` thuần túy bị 0%** vì nén 4–13 trang thành bản tóm tắt ≤ 220 từ làm rơi các mục liệt kê chi tiết (`Betweenness`/`EigenCentrality` ở `q07`, danh sách ngôn ngữ không hỗ trợ WebGL ở `q21`). Khi bổ sung bước **drill-down kiểu DRIFT Search** (`global_drift` — dùng cộng đồng Louvain để khoanh vùng trang rồi kéo top-6 chunk gốc trong cộng đồng đó), accuracy trên `aggregation` nhảy từ **0% lên 100%** (vượt `flat` 75% và local `graph`/`hybrid` 50%, ngang `agentic` 100%), nhưng đổi lại tốn **5 calls/câu (\$0,0010/câu — gấp 10× `flat`)**.
